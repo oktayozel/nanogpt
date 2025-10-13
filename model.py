@@ -10,6 +10,7 @@ https://github.com/huggingface/transformers/blob/main/src/transformers/models/gp
 import math
 import inspect
 from dataclasses import dataclass
+from einops import einsum, rearrange
 
 import torch
 import torch.nn as nn
@@ -27,6 +28,9 @@ class LayerNorm(nn.Module):
         return F.layer_norm(input, self.weight.shape, self.weight, self.bias, 1e-5)
 
 class CausalSelfAttention(nn.Module):
+    """
+    nanoGPT implementation of multi-head attention
+    """
 
     def __init__(self, config):
         super().__init__()
@@ -42,7 +46,8 @@ class CausalSelfAttention(nn.Module):
         self.n_embd = config.n_embd
         self.dropout = config.dropout
         # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
-        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        # self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        self.flash = False
         if not self.flash:
             print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
             # causal mask to ensure that attention is only applied to the left in the input sequence
@@ -75,6 +80,88 @@ class CausalSelfAttention(nn.Module):
         y = self.resid_dropout(self.c_proj(y))
         return y
 
+class CausalSelfAttentionGQA(nn.Module):
+    """
+    Grouped Query Attention (GQA)
+
+    n_head       : number of query heads
+    n_headgroup  : number of KV groups (=> n_kv_head)
+    n_kv_head    : number of key/value heads = n_head // n_headgroup
+    head_dim     : per-head dimensionality = n_embd // n_head
+    """
+
+    def __init__(self, config):
+        super().__init__()
+
+        assert config.n_embd % config.n_head == 0, "n_embd must be divisible by n_head"
+        assert config.n_head % config.n_headgroup == 0, "n_head must be divisible by n_headgroup"
+
+        self.n_embd = config.n_embd
+        self.n_head = config.n_head                  # query heads
+        self.n_kv_head = config.n_head // config.n_headgroup
+        self.head_dim = config.n_embd // config.n_head
+        self.dropout = config.dropout
+        self.bias_flag = config.bias
+
+        # Projections: Q full width, K/V have fewer heads (n_kv_head)
+        self.q_proj = nn.Linear(self.n_embd, self.n_head * self.head_dim, bias=self.bias_flag)          # == n_embd
+        self.k_proj = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=self.bias_flag)
+        self.v_proj = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=self.bias_flag)
+
+        # Output projection (same as MHA)
+        self.c_proj = nn.Linear(self.n_head * self.head_dim, self.n_embd, bias=self.bias_flag)
+
+        self.attn_dropout = nn.Dropout(self.dropout)
+        self.resid_dropout = nn.Dropout(self.dropout)
+
+        # Flash disabled to match your class
+        # self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        self.flash = False
+        if not self.flash:
+            print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
+            self.register_buffer(
+                "bias",
+                torch.tril(torch.ones(config.block_size, config.block_size)).view(1, 1, config.block_size, config.block_size)
+            )
+
+    def forward(self, x):
+        B, T, C = x.size()
+
+        # 1) Project to Q, K, V
+        q = self.q_proj(x)  # (B, T, n_head * head_dim)
+        k = self.k_proj(x)  # (B, T, n_kv_head * head_dim)
+        v = self.v_proj(x)  # (B, T, n_kv_head * head_dim)
+
+        # 2) Reshape into heads (IMPORTANT: use head_dim for all three)
+        q = q.view(B, T, self.n_head,   self.head_dim).transpose(1, 2)      # (B, n_head,   T, head_dim)
+        k = k.view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)     # (B, n_kv_head, T, head_dim)
+        v = v.view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)     # (B, n_kv_head, T, head_dim)
+
+        # 3) Expand K/V groups to match Q heads
+        group_size = self.n_head // self.n_kv_head
+        k = k.repeat_interleave(group_size, dim=1)  # (B, n_head, T, head_dim)
+        v = v.repeat_interleave(group_size, dim=1)  # (B, n_head, T, head_dim)
+
+        # 4) Attention
+        if self.flash:
+            y = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=None,
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=True
+            )
+        else:
+            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))  # (B, n_head, T, T)
+            att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf'))
+            att = F.softmax(att, dim=-1)
+            att = self.attn_dropout(att)
+            y = att @ v  # (B, n_head, T, head_dim)
+
+        # 5) Merge heads and project out
+        y = y.transpose(1, 2).contiguous().view(B, T, self.n_head * self.head_dim)  # (B, T, n_embd)
+        y = self.resid_dropout(self.c_proj(y))
+        return y
+
 class MLP(nn.Module):
 
     def __init__(self, config):
@@ -96,7 +183,16 @@ class Block(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
-        self.attn = CausalSelfAttention(config)
+        assert config.n_headgroup <= config.n_head, "n_headgroup must be <= n_head"
+        assert config.n_head % config.n_headgroup == 0, "n_head must be divisible by n_headgroup"
+        if config.n_headgroup > 1:
+            print("Using GQA with n_headgroup =", config.n_headgroup)
+            self.attn = CausalSelfAttentionGQA(config)
+        elif config.n_headgroup == 1:
+            print("Using MHA")
+            self.attn = CausalSelfAttention(config)
+        else:
+            raise ValueError("n_headgroup must be an integer >= 1")
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
@@ -111,9 +207,10 @@ class GPTConfig:
     vocab_size: int = 50304 # GPT-2 vocab_size of 50257, padded up to nearest multiple of 64 for efficiency
     n_layer: int = 12
     n_head: int = 12
+    n_headgroup: int = 3
     n_embd: int = 768
     dropout: float = 0.0
-    bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    bias: bool = False # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
 
 class GPT(nn.Module):
 
